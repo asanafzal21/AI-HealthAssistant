@@ -3,7 +3,7 @@ import { apiFetch } from "@/lib/utils";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/primitives";
-import { AlertTriangle, Hospital, Loader2, MapPin, Navigation } from "lucide-react";
+import { AlertTriangle, Hospital, Loader2, MapPin, Navigation, Phone, ExternalLink } from "lucide-react";
 
 const severityColor = (s = "") => {
   const l = s.toLowerCase();
@@ -12,11 +12,57 @@ const severityColor = (s = "") => {
   return "bg-success text-success-foreground";
 };
 
+// Map disease keywords to hospital specialities
+const DISEASE_SPECIALITY_MAP = {
+  cholera: "infectious disease", dengue: "infectious disease", malaria: "infectious disease",
+  typhoid: "infectious disease", tuberculosis: "pulmonary", covid: "general",
+  influenza: "general", flu: "general", pneumonia: "pulmonary",
+  hepatitis: "gastroenterology", diarrhea: "gastroenterology",
+  heart: "cardiology", stroke: "neurology", diabetes: "endocrinology",
+  cancer: "oncology", skin: "dermatology", eye: "ophthalmology",
+};
+
+function getSpeciality(diseaseName = "") {
+  const lower = diseaseName.toLowerCase();
+  for (const [key, spec] of Object.entries(DISEASE_SPECIALITY_MAP)) {
+    if (lower.includes(key)) return spec;
+  }
+  return "general";
+}
+
+async function fetchNearbyHospitals(lat, lon) {
+  const radius = 10000; // 10km
+  const query = `
+    [out:json][timeout:25];
+    (
+      node["amenity"="hospital"](around:${radius},${lat},${lon});
+      way["amenity"="hospital"](around:${radius},${lat},${lon});
+      node["amenity"="clinic"](around:${radius},${lat},${lon});
+    );
+    out body center 15;
+  `;
+  const res = await fetch("https://overpass-api.de/api/interpreter", {
+    method: "POST",
+    body: query,
+  });
+  const data = await res.json();
+  return (data.elements ?? []).map((el) => ({
+    id: el.id,
+    name: el.tags?.name || el.tags?.["name:en"] || "Unnamed Hospital",
+    type: el.tags?.amenity === "clinic" ? "Clinic" : "Hospital",
+    phone: el.tags?.phone || el.tags?.["contact:phone"] || null,
+    lat: el.lat ?? el.center?.lat,
+    lon: el.lon ?? el.center?.lon,
+  })).filter((h) => h.name !== "Unnamed Hospital" || h.phone);
+}
+
 export function DiseaseMap() {
   const [input, setInput] = useState("");
   const [locationName, setLocationName] = useState("");
   const [coords, setCoords] = useState(null);
   const [alerts, setAlerts] = useState(null);
+  const [hospitals, setHospitals] = useState([]);
+  const [loadingHospitals, setLoadingHospitals] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -32,12 +78,21 @@ export function DiseaseMap() {
   async function fetchAlerts(lat, lon, name) {
     setLoading(true);
     setAlerts(null);
+    setHospitals([]);
     setError("");
     try {
-      const data = await apiFetch("/api/disease-alerts", { lat, lon, locationName: name });
+      const [data] = await Promise.all([
+        apiFetch("/api/disease-alerts", { lat, lon, locationName: name }),
+      ]);
       setAlerts(data);
       setLocationName(name);
       setCoords({ lat, lon });
+      // Fetch hospitals separately so alerts show immediately
+      setLoadingHospitals(true);
+      fetchNearbyHospitals(lat, lon)
+        .then(setHospitals)
+        .catch(() => setHospitals([]))
+        .finally(() => setLoadingHospitals(false));
     } catch (err) {
       setError(err.message);
     } finally {
@@ -186,28 +241,70 @@ export function DiseaseMap() {
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
                 <Hospital className="h-5 w-5 text-primary" />
-                Hospitals near {locationName}
+                Hospitals & Clinics near {locationName}
               </CardTitle>
-              <CardDescription>Find hospitals and clinics in this area.</CardDescription>
+              <CardDescription>
+                Recommended based on active disease alerts in this area.
+              </CardDescription>
             </CardHeader>
-            <CardContent className="flex flex-col gap-3 sm:flex-row">
-              <a href={hospitalsUrl} target="_blank" rel="noopener noreferrer">
-                <Button>
-                  <MapPin className="h-4 w-4 mr-1.5" />
-                  Open in Google Maps
-                </Button>
-              </a>
+            <CardContent className="space-y-3">
+              {loadingHospitals && (
+                <div className="flex items-center gap-2 text-sm text-muted-foreground py-4 justify-center">
+                  <Loader2 className="h-4 w-4 animate-spin" /> Fetching nearby hospitals…
+                </div>
+              )}
+              {!loadingHospitals && hospitals.length === 0 && (
+                <p className="text-sm text-muted-foreground">No hospitals found in OpenStreetMap data for this area.</p>
+              )}
+              {hospitals.map((h) => {
+                // Find matching disease for this hospital
+                const matchedDisease = alerts?.diseases?.find(
+                  (d) => getSpeciality(d.name) !== "general"
+                    ? getSpeciality(d.name) === getSpeciality(h.name)
+                    : true
+                );
+                const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(h.name)}&center=${h.lat},${h.lon}`;
+                return (
+                  <div key={h.id} className="rounded-md border p-3 space-y-1">
+                    <div className="flex items-start justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2">
+                        <Hospital className="h-4 w-4 text-primary shrink-0" />
+                        <span className="font-medium text-sm">{h.name}</span>
+                        <Badge variant="outline" className="text-xs">{h.type}</Badge>
+                      </div>
+                      <a href={mapsUrl} target="_blank" rel="noopener noreferrer">
+                        <Button size="sm" variant="outline" className="h-7 text-xs">
+                          <ExternalLink className="h-3 w-3 mr-1" /> Directions
+                        </Button>
+                      </a>
+                    </div>
+                    {h.phone && (
+                      <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                        <Phone className="h-3 w-3" />
+                        <a href={`tel:${h.phone}`} className="hover:text-foreground">{h.phone}</a>
+                      </div>
+                    )}
+                    {matchedDisease && (
+                      <p className="text-xs text-muted-foreground">
+                        Relevant for: <span className="font-medium text-foreground">{matchedDisease.name}</span>
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
               {coords && (
-                <a
-                  href={`https://www.openstreetmap.org/?mlat=${coords.lat}&mlon=${coords.lon}#map=13/${coords.lat}/${coords.lon}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <Button variant="outline">
-                    <MapPin className="h-4 w-4 mr-1.5" />
-                    Open in OpenStreetMap
-                  </Button>
-                </a>
+                <div className="flex gap-2 pt-2 flex-wrap">
+                  <a href={hospitalsUrl} target="_blank" rel="noopener noreferrer">
+                    <Button size="sm" variant="outline">
+                      <MapPin className="h-3.5 w-3.5 mr-1.5" /> All hospitals on Google Maps
+                    </Button>
+                  </a>
+                  <a href={`https://www.openstreetmap.org/?mlat=${coords.lat}&mlon=${coords.lon}#map=13/${coords.lat}/${coords.lon}`} target="_blank" rel="noopener noreferrer">
+                    <Button size="sm" variant="outline">
+                      <MapPin className="h-3.5 w-3.5 mr-1.5" /> OpenStreetMap
+                    </Button>
+                  </a>
+                </div>
               )}
             </CardContent>
           </Card>

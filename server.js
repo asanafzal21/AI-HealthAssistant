@@ -16,7 +16,7 @@ async function callAI({ messages }) {
   const res = await fetch(GROQ_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-    body: JSON.stringify({ model: "llama-3.3-70b-versatile", messages }),
+    body: JSON.stringify({ model: "openai/gpt-oss-20b", messages }),
   });
   if (res.status === 429) throw new Error("Rate limit exceeded. Please try again shortly.");
   if (!res.ok) {
@@ -43,10 +43,25 @@ app.post("/api/predict-risk", async (req, res) => {
     const auth = await requireAuth(req, res);
     if (!auth) return;
 
-    const systemPrompt = `You are a medical risk analysis AI assistant. Analyze patient health data and return a JSON object with this exact shape:
+    // Step 1: Get risk score from XGBoost Flask service
+    let xgbResult;
+    try {
+      const xgbRes = await fetch("http://localhost:5000/predict", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(req.body),
+      });
+      if (!xgbRes.ok) throw new Error("XGBoost service error");
+      xgbResult = await xgbRes.json();
+    } catch {
+      return res.status(503).json({ error: "ML service unavailable. Make sure the Python Flask server is running on port 5000." });
+    }
+
+    const { risk_score, risk_level } = xgbResult;
+
+    // Step 2: Use Groq only for top_risks, recommendations, summary
+    const systemPrompt = `You are a medical AI assistant. Given a patient's health data and their pre-computed risk score, return a JSON object with this exact shape:
 {
-  "risk_score": <integer 0-100>,
-  "risk_level": "Low" | "Moderate" | "High" | "Very High",
   "top_risks": [ { "disease": string, "probability": "Low"|"Moderate"|"High", "reason": string } ],
   "recommendations": [ { "title": string, "detail": string, "category": "Diet"|"Exercise"|"Lifestyle"|"Medical"|"Mental Health" } ],
   "summary": "2-3 sentence plain-language summary"
@@ -56,20 +71,20 @@ Return between 3 and 6 top_risks and 4 to 8 recommendations. Never include markd
     const content = await callAI({
       messages: [
         { role: "system", content: systemPrompt },
-        { role: "user", content: `Patient data:\n${JSON.stringify(req.body, null, 2)}\n\nProvide the risk assessment JSON.` },
+        { role: "user", content: `Patient data:\n${JSON.stringify(req.body, null, 2)}\nXGBoost risk_score: ${risk_score}, risk_level: ${risk_level}\n\nProvide top_risks, recommendations, and summary JSON.` },
       ],
     });
 
     let parsed;
     try { parsed = JSON.parse(content); }
-    catch { const m = content.match(/\{[\s\S]*\}/); parsed = m ? JSON.parse(m[0]) : { risk_score: 0, risk_level: "Unknown", top_risks: [], recommendations: [], summary: content }; }
+    catch { const m = content.match(/\{[\s\S]*\}/); parsed = m ? JSON.parse(m[0]) : { top_risks: [], recommendations: [], summary: content }; }
 
     const row = {
       id: crypto.randomUUID(),
       user_id: auth.userId,
       form_data: req.body,
-      risk_score: Math.max(0, Math.min(100, Math.round(Number(parsed.risk_score) || 0))),
-      risk_level: String(parsed.risk_level ?? "Unknown"),
+      risk_score: Math.round(risk_score),
+      risk_level: String(risk_level),
       top_risks: parsed.top_risks ?? [],
       recommendations: parsed.recommendations ?? [],
       summary: parsed.summary ?? "",
